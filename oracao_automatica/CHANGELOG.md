@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1
+
+- Corrige a conexão com o WhatsApp, que caía com erro 405 desde 01/12/2026: o WhatsApp passou a recusar a versão de WhatsApp Web informada pela Baileys. O add-on agora busca a versão atual direto do web.whatsapp.com e usa a da Baileys só como reserva.
+
 ## 1.3.0
 
 - Atualiza a biblioteca do WhatsApp (Baileys) para a versão 7, com suporte ao novo formato de contatos "LID". Corrige contatos que ficavam em "Aguardando mensagem" mesmo após reenvio.

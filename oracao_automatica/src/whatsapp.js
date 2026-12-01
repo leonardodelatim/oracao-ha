@@ -9,12 +9,30 @@ const { PASTA_SESSAO_WA, log, esperar, aleatorio } = require('./util');
 
 // A Baileys 7 (com suporte ao novo formato de contatos "LID" do WhatsApp) é um módulo ES,
 // então é carregada com import() na primeira conexão.
-let makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, BufferJSON, proto;
+let makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, BufferJSON, proto;
 async function carregarBaileys() {
   if (makeWASocket) return;
   const b = await import('baileys');
   makeWASocket = b.makeWASocket || b.default;
-  ({ useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, BufferJSON, proto } = b);
+  ({ useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, BufferJSON, proto } = b);
+}
+
+// Versão do WhatsApp Web informada na conexão. Desde 01/12/2026 o WhatsApp recusa (erro 405)
+// a versão publicada pela Baileys, então busca a versão atual direto do web.whatsapp.com e só
+// usa a da Baileys como reserva. A última versão que funcionou fica guardada para os reinícios.
+let ultimaVersao;
+async function versaoWhatsApp() {
+  try {
+    if (fetchLatestWaWebVersion) {
+      const w = await Promise.race([
+        fetchLatestWaWebVersion({}),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('tempo esgotado')), 10000)),
+      ]);
+      if (w && w.version && !w.error) return (ultimaVersao = w.version);
+    }
+  } catch { /* tenta a da Baileys */ }
+  if (ultimaVersao) return ultimaVersao;
+  try { return (await fetchLatestBaileysVersion()).version; } catch { return undefined; }
 }
 
 // Antes da primeira conexão com a Baileys 7, guarda uma cópia da sessão antiga.
@@ -96,8 +114,8 @@ async function iniciar(callbacks = {}) {
   const minha = ++geracao;
 
   const { state, saveCreds } = await useMultiFileAuthState(PASTA_SESSAO_WA);
-  let version;
-  try { ({ version } = await fetchLatestBaileysVersion()); } catch { /* usa a padrão */ }
+  const version = await versaoWhatsApp();
+  if (version) log(`WhatsApp Web versão ${version.join('.')}.`);
   if (minha !== geracao) return;
 
   sock = makeWASocket({
