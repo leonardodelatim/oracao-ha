@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.2
+
+- O áudio agora é enviado **uma vez só** aos servidores de mídia do WhatsApp e reaproveitado para todos os destinos. Antes cada grupo fazia o próprio envio do arquivo, e uma instabilidade deixava alguns grupos só com a mensagem de texto, sem o áudio ("Media upload failed on all hosts").
+- O áudio sobe ao WhatsApp **antes** de qualquer mensagem de texto: se não subir, nada é enviado, e nenhum grupo fica só com o texto.
+- Até 4 tentativas para subir o áudio (pausas de 30 s, 2 min e 5 min), renovando a conexão de mídia do WhatsApp a cada nova tentativa. Até 3 tentativas por destino.
+- Segunda rodada automática: quem falhar recebe uma nova tentativa 15 minutos depois. O aviso de falha só sai se, mesmo assim, algum destino ficar sem o áudio.
+- "Reenviar para quem falhou" não repete a mensagem de texto para quem já a recebeu; manda só o áudio.
+- Falhas dos servidores de mídia do WhatsApp aparecem resumidas no log, para facilitar o diagnóstico.
+
 ## 1.3.1
 
 - Corrige a conexão com o WhatsApp, que caía com erro 405 desde 01/12/2026: o WhatsApp passou a recusar a versão de WhatsApp Web informada pela Baileys. O add-on agora busca a versão atual direto do web.whatsapp.com e usa a da Baileys só como reserva.

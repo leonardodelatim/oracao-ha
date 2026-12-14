@@ -62,6 +62,7 @@ const app = {
     if (!wa.status.conectado) throw new Error('WhatsApp não está conectado.');
     const cfg = util.carregarConfig();
     let destinos = cfg.whatsapp.destinos;
+    let semTexto = [];
     if (modo === 'teste') {
       const jid = util.numeroParaJid(cfg.whatsapp.meuNumero);
       if (!jid) throw new Error('Cadastre o seu número em Destinos para usar o teste.');
@@ -78,12 +79,13 @@ const app = {
       const nomes = new Set(ultimo?.falhas || []);
       destinos = destinos.filter((d) => nomes.has(d.nome));
       if (!destinos.length) throw new Error('O último envio não teve falhas.');
+      semTexto = ultimo?.textoSemAudio || [];
     }
     if (!destinos.length) throw new Error('Nenhum destino cadastrado.');
     const msg = await tg.buscarUltimoAudio(chatAtual.entidade);
     if (!msg) throw new Error('Não encontrei nenhum áudio recente no chat.');
     const dia = util.diaDoAudio(opcoes, msg.date);
-    processar(msg, { destinos, registrar: modo !== 'teste', dia });
+    processar(msg, { destinos, registrar: modo !== 'teste', dia, semTexto, novaRodada: false });
   },
 };
 
@@ -97,7 +99,11 @@ function processar(msg, opts) {
   return fila;
 }
 
-async function tratarAudio(msg, { destinos, registrar = true, dia } = {}) {
+// Quem falhar no envio das 03:00 ganha uma segunda rodada automática alguns minutos depois.
+// O aviso de falha só sai se, mesmo depois dela, algum destino ficar sem o áudio.
+const NOVA_RODADA_MIN = 15;
+
+async function tratarAudio(msg, { destinos, registrar = true, dia, semTexto = [], novaRodada = true, rodada = 1, audioPronto = null } = {}) {
   const cfg = util.carregarConfig();
   destinos = destinos || cfg.whatsapp.destinos;
   const estado = util.carregarEstado();
@@ -110,17 +116,22 @@ async function tratarAudio(msg, { destinos, registrar = true, dia } = {}) {
   enviando = true;
   atualizarSensor('enviando');
   try {
-    log(`Oração encontrada (mensagem ${msg.id}). Baixando...`);
-    const audio = await tg.baixarAudio(msg);
-    log(`Baixado: ${(audio.buffer.length / 1024).toFixed(0)} KB (${audio.mime}).`);
-    try {
-      fs.writeFileSync(path.join(util.AUDIOS, `oracao-${hoje}-${msg.id}${audio.ext}`), audio.buffer);
-    } catch (err) {
-      log('Não consegui salvar cópia em /media:', err.message);
+    let audio = audioPronto;
+    if (!audio) {
+      log(`Oração encontrada (mensagem ${msg.id}). Baixando...`);
+      audio = await tg.baixarAudio(msg);
+      log(`Baixado: ${(audio.buffer.length / 1024).toFixed(0)} KB (${audio.mime}).`);
+      try {
+        fs.writeFileSync(path.join(util.AUDIOS, `oracao-${hoje}-${msg.id}${audio.ext}`), audio.buffer);
+      } catch (err) {
+        log('Não consegui salvar cópia em /media:', err.message);
+      }
+    } else {
+      log(`Segunda rodada da oração de ${util.dataBR(hoje)} para ${destinos.length} destino(s) que falharam.`);
     }
 
     // Marca ANTES de enviar: se o add-on reiniciar no meio, ninguém recebe em dobro.
-    if (registrar) {
+    if (registrar && rodada === 1) {
       estado.ultimaMensagemId = Math.max(estado.ultimaMensagemId || 0, msg.id);
       estado.ultimoEnvioData = hoje;
       util.salvarEstado(estado);
@@ -128,22 +139,47 @@ async function tratarAudio(msg, { destinos, registrar = true, dia } = {}) {
 
     const mensagem = util.mensagemDoDia(opcoes, hoje);
     log(`Enviando para ${destinos.length} destino(s)${mensagem ? ` com a mensagem: "${mensagem}"` : ''}...`);
-    const r = await wa.enviarAudio(audio, destinos, { intervalo: opcoes.intervalo, mensagem, legenda: opcoes.legenda });
-    log(`Concluído: ${r.ok.length} ok, ${r.falhas.length} falha(s).`);
+    const r = await wa.enviarAudio(audio, destinos, { intervalo: opcoes.intervalo, mensagem, legenda: opcoes.legenda, semTexto });
+    log(`Concluído${rodada > 1 ? ' (segunda rodada)' : ''}: ${r.ok.length} ok, ${r.falhas.length} falha(s).`);
 
     if (registrar) {
       const e = util.carregarEstado();
-      e.historico = [...(e.historico || []), { data: hoje, hora: util.hora(), mensagem: msg.id, ...r }];
+      const hist = e.historico || [];
+      const anterior = hist[hist.length - 1];
+      if (rodada > 1 && anterior && anterior.data === hoje && anterior.mensagem === msg.id) {
+        // Junta o resultado da segunda rodada ao registro do envio original.
+        anterior.ok = [...anterior.ok, ...r.ok];
+        anterior.falhas = r.falhas;
+        anterior.erros = r.erros;
+        anterior.textoSemAudio = r.textoSemAudio;
+        anterior.segundaRodada = util.hora();
+      } else {
+        hist.push({ data: hoje, hora: util.hora(), mensagem: msg.id, ...r });
+      }
+      e.historico = hist;
       util.salvarEstado(e);
     }
+
+    if (registrar && novaRodada && rodada === 1 && r.falhas.length) {
+      const falhos = destinos.filter((d) => r.falhas.includes(d.nome));
+      log(`${r.falhas.length} destino(s) sem o áudio. Nova tentativa automática em ${NOVA_RODADA_MIN} min.`);
+      setTimeout(() => {
+        processar(msg, { destinos: falhos, registrar: true, dia: hoje, semTexto: r.textoSemAudio, rodada: 2, audioPronto: audio });
+      }, NOVA_RODADA_MIN * 60 * 1000);
+      return;
+    }
+
+    const total = rodada > 1 ? util.carregarEstado().historico?.slice(-1)[0] : null;
+    const okTotal = total ? total.ok.length : r.ok.length;
+    const destTotal = total ? total.ok.length + total.falhas.length : destinos.length;
     const resumo = r.falhas.length
-      ? `Enviada para ${r.ok.length} de ${destinos.length}. Falhou: ${r.falhas.join(', ')}.`
-      : `Oração enviada para ${r.ok.length} destino(s). 🙏`;
+      ? `Enviada para ${okTotal} de ${destTotal}. Falhou: ${r.falhas.join(', ')}.`
+      : `Oração enviada para ${okTotal} destino(s)${rodada > 1 ? ' (alguns na segunda tentativa automática)' : ''}. 🙏`;
     ha.notificar(opcoes.servicoNotificacao, registrar ? 'Oração enviada' : 'Teste da oração', resumo);
     if (registrar && r.falhas.length) {
       const detalhes = r.falhas.map((n) => `• ${n}: ${r.erros?.[n] || 'erro desconhecido'}`).join('\n');
       await avisarVoce('Falha no envio da oração',
-        `⚠️ A oração de ${util.dataBR(hoje)} não chegou em ${r.falhas.length} destino(s):\n${detalhes}\n\nPara reenviar, abra o painel "Oração" e use "Enviar para todos agora".`);
+        `⚠️ A oração de ${util.dataBR(hoje)} não chegou em ${r.falhas.length} destino(s)${rodada > 1 ? ', mesmo depois da segunda tentativa automática' : ''}:\n${detalhes}\n\nPara reenviar, abra o painel "Oração" e use "Reenviar para quem falhou" (quem já recebeu a mensagem de texto recebe só o áudio).`);
     } else if (registrar && r.reduzido) {
       log(`Áudio enviado com qualidade reduzida (${r.reduzido} kbps) por causa do limite de tamanho do WhatsApp.`);
     }

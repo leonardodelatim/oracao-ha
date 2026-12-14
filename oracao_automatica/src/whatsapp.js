@@ -10,12 +10,28 @@ const { PASTA_SESSAO_WA, log, esperar, aleatorio } = require('./util');
 // A Baileys 7 (com suporte ao novo formato de contatos "LID" do WhatsApp) é um módulo ES,
 // então é carregada com import() na primeira conexão.
 let makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, BufferJSON, proto;
+let prepareWAMessageMedia, generateWAMessageFromContent;
 async function carregarBaileys() {
   if (makeWASocket) return;
   const b = await import('baileys');
   makeWASocket = b.makeWASocket || b.default;
-  ({ useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, BufferJSON, proto } = b);
+  ({ useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, BufferJSON, proto,
+    prepareWAMessageMedia, generateWAMessageFromContent } = b);
 }
+
+// Logger da Baileys: fica em silêncio, exceto pelos avisos de falha ao subir mídia para os
+// servidores do WhatsApp, que aparecem resumidos no log do add-on (ajudam a entender falhas).
+const loggerBaileys = pino({ level: 'warn' }, {
+  write(linha) {
+    try {
+      const o = JSON.parse(linha);
+      if (/uploading/i.test(o.msg || '')) {
+        const motivo = String(o.trace || '').split('\n')[0].slice(0, 160);
+        log(`  (servidor de mídia: ${o.msg.trim()}${motivo ? ` — ${motivo}` : ''})`);
+      }
+    } catch { /* ignora */ }
+  },
+});
 
 // Versão do WhatsApp Web informada na conexão. Desde 01/12/2026 o WhatsApp recusa (erro 405)
 // a versão publicada pela Baileys, então busca a versão atual direto do web.whatsapp.com e só
@@ -121,7 +137,7 @@ async function iniciar(callbacks = {}) {
   sock = makeWASocket({
     auth: state,
     version,
-    logger: pino({ level: 'silent' }),
+    logger: loggerBaileys,
     browser: ['Home Assistant', 'Chrome', '120.0'],
     markOnlineOnConnect: false,
     syncFullHistory: false,
@@ -309,60 +325,123 @@ async function prepararNotaDeVoz(audio) {
   return { buffer: audio.buffer, mimetype, ptt: false, reduzido: false };
 }
 
-// Envia para cada destino, um por vez, com pausa aleatória entre eles:
-// primeiro a mensagem do dia (se houver), depois o áudio, depois a legenda (se houver).
-async function enviarAudio(audio, destinos, { intervalo = { min: 20, max: 60 }, mensagem = '', legenda = '' } = {}) {
+// ---- Envio do áudio ----
+// O áudio é enviado UMA vez aos servidores de mídia do WhatsApp e a mesma mídia é reaproveitada
+// para todos os destinos. Antes, cada destino fazia o seu próprio envio de ~4 MB, e bastava uma
+// instabilidade para um grupo ficar só com a mensagem de texto, sem o áudio.
+const ESPERAS_UPLOAD_S = [30, 120, 300]; // pausas entre as tentativas de subir o áudio
+const TEMPO_LIMITE_UPLOAD_MS = 3 * 60 * 1000;
+const MIDIA_VALIDA_MS = 6 * 60 * 60 * 1000; // reaproveita a mídia já enviada por até 6 horas
+let midiaPronta = null; // { origem, nota, conteudo, quando }
+
+async function subirAudio(audio) {
+  if (midiaPronta && midiaPronta.origem === audio.buffer && Date.now() - midiaPronta.quando < MIDIA_VALIDA_MS) {
+    return midiaPronta;
+  }
   const nota = await prepararNotaDeVoz(audio);
   notaAtual = nota.ptt ? await extrasNotaDeVoz(nota.buffer) : null;
   if (notaAtual) log(`Nota de voz: ${notaAtual.seconds ?? '?'} s, forma de onda ${notaAtual.waveform ? 'ok' : 'indisponível'}.`);
-  const resultado = { ok: [], falhas: [], erros: {}, reduzido: nota.reduzido ? nota.kbps : null };
 
-  for (let i = 0; i < destinos.length; i++) {
-    const d = destinos[i];
-    let erro = null;
-    let textoOk = false;
-    let audioOk = false;
-    for (let tentativa = 1; tentativa <= 2; tentativa++) {
+  let erro = null;
+  for (let tentativa = 1; tentativa <= ESPERAS_UPLOAD_S.length + 1; tentativa++) {
     try {
       const s = await aguardarConexao();
-      const jid = await resolverJid(s, d.id);
-      if (mensagem && !textoOk) {
-        await s.sendPresenceUpdate('composing', jid).catch(() => {});
-        await esperar(aleatorio(1500, 3500));
-        await enviarGuardando(s, jid, { text: mensagem });
-        textoOk = true;
-        await esperar(aleatorio(1000, 2500));
-      }
-      if (!audioOk) {
-      await s.sendPresenceUpdate('recording', jid).catch(() => {});
-      await esperar(aleatorio(2000, 5000));
-      await enviarGuardando(s, jid, {
+      // Depois de uma queda de conexão a autorização de mídia antiga pode não valer mais.
+      if (tentativa > 1) await s.refreshMediaConn(true).catch(() => {});
+      const conteudo = await prepareWAMessageMedia({
         audio: nota.buffer,
         mimetype: nota.mimetype,
         ptt: nota.ptt,
         ...(notaAtual?.seconds ? { seconds: notaAtual.seconds } : {}),
         ...(notaAtual?.waveform ? { waveform: notaAtual.waveform } : {}),
-      });
-      audioOk = true;
-      await s.sendPresenceUpdate('paused', jid).catch(() => {});
-      }
-      if (legenda) await enviarGuardando(s, jid, { text: legenda });
-      log(`  ✔ ${d.nome}${tentativa > 1 ? ' (na 2ª tentativa)' : ''}`);
-      resultado.ok.push(d.nome);
-      erro = null;
-      break;
+      }, { upload: s.waUploadToServer, mediaUploadTimeoutMs: TEMPO_LIMITE_UPLOAD_MS, logger: loggerBaileys });
+      log(`Áudio enviado ao WhatsApp${tentativa > 1 ? ` (na ${tentativa}ª tentativa)` : ''}; será reaproveitado para todos os destinos.`);
+      midiaPronta = { origem: audio.buffer, nota, conteudo, quando: Date.now() };
+      return midiaPronta;
     } catch (err) {
       erro = err;
-      if (tentativa === 1) {
-        log(`  … ${d.nome}: ${err.message}. Tentando de novo em instantes...`);
-        await esperar(aleatorio(8000, 15000));
+      const espera = ESPERAS_UPLOAD_S[tentativa - 1];
+      if (espera) {
+        log(`Não consegui enviar o áudio ao WhatsApp (${err.message}). Nova tentativa em ${espera >= 60 ? `${espera / 60} min` : `${espera} s`}...`);
+        await esperar(espera * 1000);
       }
     }
+  }
+  throw new Error(`não consegui enviar o áudio ao WhatsApp após ${ESPERAS_UPLOAD_S.length + 1} tentativas (${erro?.message})`);
+}
+
+// Manda para um destino a mídia que já está nos servidores do WhatsApp (envio leve, sem upload).
+async function enviarMidiaPronta(s, jid, midia) {
+  const conteudo = proto.Message.fromObject(proto.Message.toObject(midia.conteudo));
+  const m = generateWAMessageFromContent(jid, conteudo, { userJid: s.user?.id });
+  await s.relayMessage(jid, m.message, { messageId: m.key.id });
+  guardarEnviada(m);
+  return m;
+}
+
+// Envia para cada destino, um por vez, com pausa aleatória entre eles:
+// primeiro a mensagem do dia (se houver), depois o áudio, depois a legenda (se houver).
+// O áudio sobe ao WhatsApp ANTES de qualquer texto: se não subir, nenhum grupo recebe só a mensagem.
+// semTexto: ids que já receberam a mensagem do dia numa rodada anterior (não repete o texto).
+async function enviarAudio(audio, destinos, { intervalo = { min: 20, max: 60 }, mensagem = '', legenda = '', semTexto = [] } = {}) {
+  const resultado = { ok: [], falhas: [], erros: {}, textoSemAudio: [], reduzido: null };
+  let midia;
+  try {
+    midia = await subirAudio(audio);
+  } catch (err) {
+    log(`  ✘ ${err.message}. Nada foi enviado aos destinos.`);
+    for (const d of destinos) {
+      resultado.falhas.push(d.nome);
+      resultado.erros[d.nome] = err.message;
+    }
+    return resultado;
+  }
+  resultado.reduzido = midia.nota.reduzido ? midia.nota.kbps : null;
+  const jaTemTexto = new Set(semTexto);
+
+  for (let i = 0; i < destinos.length; i++) {
+    const d = destinos[i];
+    let erro = null;
+    let textoOk = jaTemTexto.has(d.id);
+    let audioOk = false;
+    const esperas = [10, 45]; // pausas (s) antes da 2ª e 3ª tentativas
+    for (let tentativa = 1; tentativa <= esperas.length + 1; tentativa++) {
+      try {
+        const s = await aguardarConexao();
+        const jid = await resolverJid(s, d.id);
+        if (mensagem && !textoOk) {
+          await s.sendPresenceUpdate('composing', jid).catch(() => {});
+          await esperar(aleatorio(1500, 3500));
+          await enviarGuardando(s, jid, { text: mensagem });
+          textoOk = true;
+          await esperar(aleatorio(1000, 2500));
+        }
+        if (!audioOk) {
+          await s.sendPresenceUpdate('recording', jid).catch(() => {});
+          await esperar(aleatorio(2000, 5000));
+          await enviarMidiaPronta(s, jid, midia);
+          audioOk = true;
+          await s.sendPresenceUpdate('paused', jid).catch(() => {});
+        }
+        if (legenda) await enviarGuardando(s, jid, { text: legenda });
+        log(`  ✔ ${d.nome}${tentativa > 1 ? ` (na ${tentativa}ª tentativa)` : ''}`);
+        resultado.ok.push(d.nome);
+        erro = null;
+        break;
+      } catch (err) {
+        erro = err;
+        const espera = esperas[tentativa - 1];
+        if (espera) {
+          log(`  … ${d.nome}: ${err.message}. Tentando de novo em ${espera} s...`);
+          await esperar(espera * 1000);
+        }
+      }
     }
     if (erro) {
       log(`  ✘ ${d.nome}: ${erro.message}`);
       resultado.falhas.push(d.nome);
       resultado.erros[d.nome] = erro.message;
+      if (mensagem && textoOk && !audioOk) resultado.textoSemAudio.push(d.id);
     }
     if (i < destinos.length - 1) await esperar(aleatorio(intervalo.min, intervalo.max) * 1000);
   }

@@ -38,6 +38,13 @@ Pronto. A partir de amanhã o envio é automático. Cada áudio também fica sal
 | Mensagem depois do áudio | texto opcional enviado depois do áudio |
 | Serviço de notificação | por exemplo `notify.mobile_app_meu_celular`; avisa no celular quando enviar, se der erro ou se o WhatsApp desconectar |
 
+## Se o envio falhar
+
+1. O áudio é enviado uma única vez aos servidores do WhatsApp, **antes** de qualquer mensagem. Se não subir, o app tenta de novo até 4 vezes (30 s, 2 min e 5 min de pausa) e não manda nada aos grupos enquanto isso, para nenhum grupo ficar só com o texto.
+2. Cada destino tem até 3 tentativas.
+3. Quem ainda assim não receber ganha uma **segunda rodada automática 15 minutos depois**.
+4. Só se a segunda rodada também falhar você recebe o aviso no WhatsApp. Use **Reenviar para quem falhou** no painel: quem já recebeu a mensagem de texto recebe só o áudio.
+
 ## Usar em automações e no painel
 
 O app cria o sensor **`sensor.oracao_automatica`**. Os estados possíveis são:
