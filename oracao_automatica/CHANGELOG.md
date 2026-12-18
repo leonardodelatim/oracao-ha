@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.3
+
+- Atualiza a biblioteca do WhatsApp (Baileys) da 7.0.0-rc14 para a versão estável 7.0.1, que confirma corretamente as atualizações de Status recebidas. Antes, o servidor do WhatsApp derrubava a conexão a cada ~50 minutos (erro 500).
+
 ## 1.3.2
 
 - O áudio agora é enviado **uma vez só** aos servidores de mídia do WhatsApp e reaproveitado para todos os destinos. Antes cada grupo fazia o próprio envio do arquivo, e uma instabilidade deixava alguns grupos só com a mensagem de texto, sem o áudio ("Media upload failed on all hosts").
